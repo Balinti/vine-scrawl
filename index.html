@@ -1,0 +1,1064 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vine Vault – Swing. Latch. Survive.</title>
+<meta name="description" content="Tap to launch your vine-sprite between rotating branch nodes. One tap per move. How long can you hold your streak?">
+<meta name="keywords" content="vine vault, hyper casual game, tap game, timing game, html5 game, free browser game, vine swing game">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#2c1654">
+<meta property="og:title" content="Vine Vault – Swing. Latch. Survive.">
+<meta property="og:description" content="Tap to launch your vine-sprite between rotating branch nodes. One tap per move. How long can you hold your streak?">
+<meta property="og:image" content="https://balinti.github.io/vine-scrawl/og-image.png">
+<meta property="og:url" content="https://balinti.github.io/vine-scrawl/">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Vine Vault – Swing. Latch. Survive.">
+<meta name="twitter:description" content="Tap to launch your vine-sprite between rotating branch nodes. One tap per move. How long can you hold your streak?">
+<meta name="twitter:image" content="https://balinti.github.io/vine-scrawl/og-image.png">
+<link rel="canonical" href="https://balinti.github.io/vine-scrawl/">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{
+  width:100%;height:100%;
+  background:#1a0d33;
+  display:flex;align-items:center;justify-content:center;
+  overflow:hidden;
+  font-family:'Segoe UI',system-ui,sans-serif;
+}
+#wrap{
+  position:relative;
+  width:100%;max-width:420px;
+  height:100%;max-height:750px;
+  display:flex;align-items:center;justify-content:center;
+}
+canvas{
+  display:block;
+  width:100%;height:100%;
+  touch-action:none;
+  cursor:pointer;
+}
+@media(min-width:760px){
+  body{padding:0 160px}
+}
+@media(max-height:750px){
+  #wrap{max-height:100vh;padding-bottom:55px}
+}
+</style>
+</head>
+<body>
+<div id="wrap">
+<canvas id="c"></canvas>
+</div>
+<script>
+(()=>{
+'use strict';
+
+// ── canvas setup ─────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const wrap   = document.getElementById('wrap');
+let W=420, H=750, DPR=1;
+
+function resize(){
+  const r = wrap.getBoundingClientRect();
+  W = r.width; H = r.height;
+  DPR = Math.min(window.devicePixelRatio||1, 2);
+  canvas.width  = W*DPR;
+  canvas.height = H*DPR;
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── constants ────────────────────────────────────────────────────────────────
+const HUB_R   = 28;
+const RING_R  = ()=> Math.min(W,H)*0.32;
+const NODE_R  = 18;
+const SPRITE_R= 12;
+const LATCH_THRESHOLD = NODE_R + SPRITE_R - 4;
+const BASE_FLIGHT= 380;  // ms
+const PERFECT_WIN= 40;   // ms
+
+const TIERS=[
+  {min:0,  max:9,  branches:6, speed:0.30, name:'Sapling', flight:380},
+  {min:10, max:19, branches:5, speed:0.45, name:'Canopy',  flight:380},
+  {min:20, max:29, branches:4, speed:0.60, name:'Crown',   flight:380},
+  {min:30, max:39, branches:4, speed:0.75, name:'Apex',    flight:380},
+  {min:40, max:49, branches:3, speed:0.90, name:'Apex',    flight:280},
+  {min:50, max:999,branches:3, speed:1.10, name:'Apex',    flight:280},
+];
+
+function getTier(score){
+  for(const t of TIERS) if(score>=t.min && score<=t.max) return t;
+  return TIERS[TIERS.length-1];
+}
+
+// ── state ────────────────────────────────────────────────────────────────────
+let state='start'; // 'start'|'playing'|'gameover'
+let score=0, bestScore=0, streak=0, bestStreak=0;
+let ringAngle=0, ringSpeed=0.30;
+let branchCount=6;
+let flightDuration=380;
+let branches=[];          // [{angle, dead, ghost}]
+let curBranch=0;          // index of branch sprite is on
+let sprite={x:0,y:0,vx:0,vy:0,flying:false,t:0,fromX:0,fromY:0,toX:0,toY:0,flightT:0,angle:0,spin:0};
+let hue=120;
+let bgDepth=0;
+let shakeTx=0, shakeTy=0, shakeT=0;
+let particles=[];
+let tierFlash=0; // timer for tier change flash
+let tierName=''; // name to show
+let tierBadgeT=0;
+let reversing=false, reverseT=0, reverseCount=0;
+let bloomT=0;
+let goSprite={x:0,y:0,vx:0,vy:0,spin:0,alive:false};
+let scoreAnim=0; // 0..1 for gameover score pulse
+let challengeScore=0; // from URL
+let isChallenge=false;
+let newBest=false;
+let lastLatchMs=0; // for perfect timing detect
+let perfectFlash=0;
+let prevTierIdx=-1;
+
+try{bestScore=parseInt(localStorage.getItem('vineVaultBest')||'0');}catch(e){}
+
+// ── URL params ───────────────────────────────────────────────────────────────
+const params=new URLSearchParams(location.search);
+if(params.has('target')||params.has('challenge')){
+  challengeScore=parseInt(params.get('target')||params.get('challenge')||'0');
+  if(challengeScore>0) isChallenge=true;
+}
+
+// ── branch helpers ───────────────────────────────────────────────────────────
+function buildBranches(n){
+  branches=[];
+  for(let i=0;i<n;i++){
+    branches.push({
+      angle: (i/n)*Math.PI*2,
+      dead:  false,
+      ghost: false,
+      crackT:0,
+      dustT:0,
+      trail: [],
+    });
+  }
+}
+
+function branchPos(b){
+  const rr=RING_R();
+  return {
+    x: W/2 + Math.cos(ringAngle+b.angle)*rr,
+    y: H/2 + Math.sin(ringAngle+b.angle)*rr,
+  };
+}
+
+function nextLiveBranch(){
+  // clockwise = increasing angle
+  const n=branches.length;
+  for(let i=1;i<=n;i++){
+    const idx=(curBranch+i)%n;
+    if(!branches[idx].dead && !branches[idx].ghost) return idx;
+  }
+  return (curBranch+1)%n;
+}
+
+// ── init game ────────────────────────────────────────────────────────────────
+function initGame(){
+  score=0; streak=0; bestStreak=0; hue=120; bgDepth=0;
+  ringAngle=0; reversing=false; reverseT=0; reverseCount=0;
+  prevTierIdx=-1; tierFlash=0; tierBadgeT=0; perfectFlash=0; bloomT=0;
+  particles=[];
+  const tier=getTier(0);
+  branchCount=tier.branches;
+  ringSpeed=tier.speed * (reversing?-1:1);
+  flightDuration=tier.flight;
+  buildBranches(branchCount);
+  // start on branch 0
+  curBranch=0;
+  const p=branchPos(branches[0]);
+  sprite={
+    x:p.x,y:p.y,flying:false,t:0,
+    fromX:p.x,fromY:p.y,toX:p.x,toY:p.y,flightT:0,
+    angle:0,spin:0,
+  };
+  goSprite.alive=false;
+  scoreAnim=0;
+  newBest=false;
+  state='playing';
+}
+
+// ── launch ───────────────────────────────────────────────────────────────────
+function launch(){
+  if(sprite.flying) return;
+  lastLatchMs=performance.now();
+  const target=nextLiveBranch();
+  const tp=branchPos(branches[target]);
+  sprite.flying=true;
+  sprite.fromX=sprite.x;
+  sprite.fromY=sprite.y;
+  sprite.flightT=0;
+  // arc through hub
+  sprite._target=target;
+  sprite._hub={x:W/2,y:H/2};
+}
+
+// ── latch ────────────────────────────────────────────────────────────────────
+function latch(targetIdx){
+  const tier=getTier(score);
+  // check shrink at 50+
+  let threshold = LATCH_THRESHOLD;
+  if(score>=50) threshold *= 0.80;
+
+  const tp=branchPos(branches[targetIdx]);
+  const dx=sprite.x-tp.x, dy=sprite.y-tp.y;
+  if(Math.sqrt(dx*dx+dy*dy)>threshold){
+    gameOver(); return;
+  }
+
+  // perfect timing?
+  const elapsed=performance.now()-lastLatchMs;
+  const isPerfect = Math.abs(elapsed - flightDuration) < PERFECT_WIN;
+  if(isPerfect){ perfectFlash=0.6; }
+
+  curBranch=targetIdx;
+  sprite.flying=false;
+  sprite.x=tp.x; sprite.y=tp.y;
+  score++;
+  streak++;
+  if(streak>bestStreak) bestStreak=streak;
+  hue=(hue+15)%360;
+  if(score>bestScore){ bestScore=score; try{localStorage.setItem('vineVaultBest',bestScore);}catch(e){} }
+
+  // particles
+  spawnParticles(sprite.x,sprite.y, isPerfect);
+
+  // bloom at combo 5+
+  if(streak>=5) bloomT=0.5;
+
+  // check tier
+  checkTier();
+
+  // apply dead/ghost rules for new tier
+  applyTierRules();
+
+  // reverse rule (Crown: every 10pts for 3 beats)
+  if(score>=20 && score<30 && score%10===0 && reverseCount<3){
+    reversing=!reversing;
+    reverseCount++;
+    if(reverseCount>=3){ reversing=false; reverseCount=0; }
+  }
+  if(score>=30) { reversing=false; reverseCount=0; }
+}
+
+function applyTierRules(){
+  const tier=getTier(score);
+  // reset all
+  branches.forEach(b=>{ b.dead=false; b.ghost=false; });
+  if(score>=10 && score<20){
+    // one random dead branch (not current)
+    let di;
+    do{ di=Math.floor(Math.random()*branches.length); } while(di===curBranch);
+    branches[di].dead=true;
+  }
+  if(score>=30 && score<40){
+    // one ghost branch
+    let gi;
+    do{ gi=Math.floor(Math.random()*branches.length); } while(gi===curBranch);
+    branches[gi].ghost=true;
+  }
+}
+
+function checkTier(){
+  const tierIdx=TIERS.findIndex(t=>score>=t.min && score<=t.max);
+  if(tierIdx!==prevTierIdx && tierIdx>0){
+    prevTierIdx=tierIdx;
+    const t=TIERS[tierIdx];
+    tierFlash=1.0;
+    tierBadgeT=2.0;
+    tierName=t.name;
+    branchCount=t.branches;
+    flightDuration=t.flight;
+    buildBranches(branchCount);
+    curBranch=0;
+    const p=branchPos(branches[0]);
+    sprite.x=p.x; sprite.y=p.y;
+  } else {
+    prevTierIdx=Math.max(prevTierIdx,tierIdx);
+    const t=getTier(score);
+    branchCount=t.branches;
+    if(branches.length!==branchCount){
+      buildBranches(branchCount);
+      curBranch=0;
+    }
+    flightDuration=t.flight;
+  }
+  const t=getTier(score);
+  ringSpeed=t.speed + score*0.004;
+}
+
+// ── game over ─────────────────────────────────────────────────────────────────
+function gameOver(){
+  if(score>bestScore){
+    newBest=true;
+    bestScore=score;
+    try{localStorage.setItem('vineVaultBest',bestScore);}catch(e){}
+  }
+  shakeT=0.6;
+  // sprite tumbles to hub
+  goSprite={
+    x:sprite.x, y:sprite.y,
+    vx:(W/2-sprite.x)*0.05,
+    vy:(H/2-sprite.y)*0.05,
+    spin: (Math.random()-0.5)*0.4,
+    alive:true,
+  };
+  sprite.flying=false;
+  scoreAnim=0;
+  state='gameover';
+}
+
+// ── particles ────────────────────────────────────────────────────────────────
+const POOL_SIZE=80;
+for(let i=0;i<POOL_SIZE;i++) particles.push({alive:false});
+
+function spawnParticles(x,y,perfect){
+  const count=perfect?14:9;
+  let spawned=0;
+  for(const p of particles){
+    if(!p.alive){
+      const a=Math.random()*Math.PI*2;
+      const sp=1.5+Math.random()*3.5;
+      p.alive=true;
+      p.x=x; p.y=y;
+      p.vx=Math.cos(a)*sp;
+      p.vy=Math.sin(a)*sp - 1;
+      p.life=1; p.decay=0.018+Math.random()*0.015;
+      p.r=3+Math.random()*4;
+      p.hue=hue+Math.random()*30-15;
+      p.gold=perfect;
+      spawned++;
+      if(spawned>=count) break;
+    }
+  }
+}
+
+function spawnDust(x,y){
+  for(const p of particles){
+    if(!p.alive){
+      const a=-Math.PI/2 + (Math.random()-0.5)*0.8;
+      p.alive=true;
+      p.x=x; p.y=y;
+      p.vx=Math.cos(a)*0.6;
+      p.vy=Math.sin(a)*0.6;
+      p.life=1; p.decay=0.025;
+      p.r=2; p.hue=30; p.gold=false;
+      return;
+    }
+  }
+}
+
+// ── input ────────────────────────────────────────────────────────────────────
+function handleInput(){
+  if(state==='start'){ initGame(); return; }
+  if(state==='gameover'){ state='start'; return; }
+  if(state==='playing') launch();
+}
+
+canvas.addEventListener('pointerdown', e=>{ e.preventDefault(); handleInput(); });
+window.addEventListener('keydown', e=>{
+  if(e.code==='Space'||e.code==='Enter'){ e.preventDefault(); handleInput(); }
+});
+
+// ── share ────────────────────────────────────────────────────────────────────
+function shareScore(){
+  const mult = streak>=5?`×${streak} `:'';
+  const url=`${location.origin}${location.pathname}?target=${score}`;
+  const txt=`I latched ${score} branches in Vine Vault 🌿 Can you beat ${mult}streak? ${url}`;
+  if(navigator.share){
+    navigator.share({title:'Vine Vault',text:txt,url}).catch(()=>{});
+  } else {
+    navigator.clipboard.writeText(txt).then(()=>showToast('Copied!')).catch(()=>{});
+  }
+}
+
+function challengeFriend(){
+  const url=`${location.origin}${location.pathname}?challenge=${score}`;
+  navigator.clipboard.writeText(url).then(()=>showToast('Challenge link copied!')).catch(()=>{});
+}
+
+let toastT=0, toastMsg='';
+function showToast(msg){ toastMsg=msg; toastT=2.0; }
+
+// ── game loop ────────────────────────────────────────────────────────────────
+let last=0;
+function loop(ts){
+  const dt=Math.min((ts-last)/1000, 0.05);
+  last=ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ── update ───────────────────────────────────────────────────────────────────
+function update(dt){
+  // shake decay
+  if(shakeT>0){
+    shakeT=Math.max(0,shakeT-dt*2.5);
+    const mag=shakeT*12;
+    shakeTx=(Math.random()-0.5)*mag*2;
+    shakeTy=(Math.random()-0.5)*mag*2;
+  } else { shakeTx=0; shakeTy=0; }
+
+  if(state==='playing'){
+    // tier flash slowdown
+    if(tierFlash>0){
+      tierFlash=Math.max(0,tierFlash-dt*2);
+      ringSpeed *= 0.92; // slowdown during flash
+    } else {
+      // normal ring speed update
+      const t=getTier(score);
+      const target=t.speed + score*0.004;
+      ringSpeed += (target - Math.abs(ringSpeed))*dt*2;
+    }
+
+    // ring rotation
+    const dir=reversing?-1:1;
+    ringAngle += ringSpeed * dir * dt;
+
+    // update branch trails
+    for(const b of branches){
+      const p=branchPos(b);
+      b.trail.push({x:p.x,y:p.y});
+      if(b.trail.length>8) b.trail.shift();
+      // dust from dead branches
+      if(b.dead){
+        b.dustT=(b.dustT||0)+dt;
+        if(b.dustT>0.5){ b.dustT=0; spawnDust(p.x,p.y); }
+      }
+    }
+
+    // sprite flight arc
+    if(sprite.flying){
+      sprite.flightT += dt*1000;
+      const prog=Math.min(sprite.flightT/flightDuration,1);
+      // arc: go through hub midpoint
+      const t2=sprite._target;
+      const tp=branchPos(branches[t2]);
+      const hub={x:W/2,y:H/2};
+      // quadratic bezier: start -> hub -> end
+      const t=prog;
+      const mt=1-t;
+      sprite.x = mt*mt*sprite.fromX + 2*mt*t*hub.x + t*t*tp.x;
+      sprite.y = mt*mt*sprite.fromY + 2*mt*t*hub.y + t*t*tp.y;
+
+      if(prog>=1){
+        sprite.flying=false;
+        latch(t2);
+      }
+    }
+
+    // bloom decay
+    if(bloomT>0) bloomT=Math.max(0,bloomT-dt*0.5);
+    // perfect flash decay
+    if(perfectFlash>0) perfectFlash=Math.max(0,perfectFlash-dt*2);
+    // tier badge decay
+    if(tierBadgeT>0) tierBadgeT=Math.max(0,tierBadgeT-dt);
+    // toast
+    if(toastT>0) toastT=Math.max(0,toastT-dt);
+
+    // bgDepth
+    bgDepth=Math.min(score/50,1);
+  }
+
+  if(state==='gameover'){
+    scoreAnim=Math.min(scoreAnim+dt*2,1);
+    if(goSprite.alive){
+      goSprite.x+=goSprite.vx;
+      goSprite.y+=goSprite.vy;
+      goSprite.vx*=0.95; goSprite.vy*=0.95;
+      goSprite.spin*=0.97;
+    }
+    if(toastT>0) toastT=Math.max(0,toastT-dt);
+  }
+
+  // particles
+  for(const p of particles){
+    if(!p.alive) continue;
+    p.x+=p.vx; p.y+=p.vy;
+    p.vy+=0.12; // gravity
+    p.vx*=0.97;
+    p.life-=p.decay;
+    if(p.life<=0) p.alive=false;
+  }
+}
+
+// ── draw helpers ─────────────────────────────────────────────────────────────
+function lerp(a,b,t){return a+(b-a)*t;}
+
+function drawBg(){
+  const t=bgDepth;
+  // dawn shift at 50+
+  let c1,c2;
+  if(score>=50){
+    c1=`hsl(${lerp(270,30,Math.min((score-50)/20,1))},60%,8%)`;
+    c2=`hsl(${lerp(250,20,Math.min((score-50)/20,1))},50%,14%)`;
+  } else {
+    c1=`hsl(270,${lerp(60,40,t)}%,${lerp(8,5,t)}%)`;
+    c2=`hsl(250,${lerp(50,35,t)}%,${lerp(14,8,t)}%)`;
+  }
+  const grad=ctx.createRadialGradient(W/2,H/2,0,W/2,H/2,Math.max(W,H)*0.7);
+  grad.addColorStop(0,c2);
+  grad.addColorStop(1,c1);
+  ctx.fillStyle=grad;
+  ctx.fillRect(0,0,W,H);
+}
+
+function drawHub(){
+  // hub glow
+  const g=ctx.createRadialGradient(W/2,H/2,0,W/2,H/2,HUB_R*2.5);
+  g.addColorStop(0,`hsla(${hue},70%,60%,0.25)`);
+  g.addColorStop(1,'transparent');
+  ctx.fillStyle=g;
+  ctx.beginPath(); ctx.arc(W/2,H/2,HUB_R*2.5,0,Math.PI*2); ctx.fill();
+
+  // bloom ring
+  if(bloomT>0){
+    ctx.save();
+    ctx.globalAlpha=bloomT*0.35;
+    const bg=ctx.createRadialGradient(W/2,H/2,RING_R()*0.7,W/2,H/2,RING_R()*1.3);
+    bg.addColorStop(0,'transparent');
+    bg.addColorStop(0.5,`hsla(${hue},80%,65%,1)`);
+    bg.addColorStop(1,'transparent');
+    ctx.fillStyle=bg;
+    ctx.beginPath(); ctx.arc(W/2,H/2,RING_R()*1.3,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+
+  // hub circle
+  ctx.beginPath();
+  ctx.arc(W/2,H/2,HUB_R,0,Math.PI*2);
+  ctx.fillStyle=`hsl(${hue},45%,22%)`;
+  ctx.fill();
+  ctx.strokeStyle=`hsl(${hue},60%,50%)`;
+  ctx.lineWidth=2;
+  ctx.stroke();
+
+  // hub inner dot
+  ctx.beginPath();
+  ctx.arc(W/2,H/2,6,0,Math.PI*2);
+  ctx.fillStyle=`hsl(${hue},70%,65%)`;
+  ctx.fill();
+}
+
+function drawRing(){
+  // dashed orbit ring
+  ctx.save();
+  ctx.setLineDash([6,8]);
+  ctx.beginPath();
+  ctx.arc(W/2,H/2,RING_R(),0,Math.PI*2);
+  ctx.strokeStyle=`hsla(${hue},40%,55%,0.18)`;
+  ctx.lineWidth=1.5;
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+function drawBranches(){
+  for(let i=0;i<branches.length;i++){
+    const b=branches[i];
+    const p=branchPos(b);
+    const isCurrent=i===curBranch;
+
+    // motion trail
+    if(b.trail.length>1){
+      ctx.save();
+      for(let j=1;j<b.trail.length;j++){
+        const alpha=j/b.trail.length*0.35;
+        const rr=(NODE_R-4)*j/b.trail.length;
+        ctx.beginPath();
+        ctx.arc(b.trail[j].x,b.trail[j].y,Math.max(rr,2),0,Math.PI*2);
+        ctx.fillStyle=b.dead?`rgba(80,80,80,${alpha})`:`hsla(${hue},60%,55%,${alpha})`;
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // vine line from hub to branch
+    ctx.beginPath();
+    ctx.moveTo(W/2,H/2);
+    ctx.lineTo(p.x,p.y);
+    const lAlpha = b.dead?0.08: b.ghost?0.12:0.18;
+    ctx.strokeStyle=`hsla(${hue},50%,50%,${lAlpha})`;
+    ctx.lineWidth=1;
+    ctx.stroke();
+
+    if(b.ghost){
+      // ghost: translucent, no real hitbox
+      ctx.save();
+      ctx.globalAlpha=0.35;
+      ctx.beginPath();
+      ctx.arc(p.x,p.y,NODE_R,0,Math.PI*2);
+      ctx.fillStyle=`hsl(${hue},50%,50%)`;
+      ctx.fill();
+      ctx.strokeStyle=`hsl(${hue},60%,70%)`;
+      ctx.lineWidth=1.5;
+      ctx.stroke();
+      ctx.restore();
+      continue;
+    }
+
+    if(b.dead){
+      // cracked charcoal
+      ctx.beginPath();
+      ctx.arc(p.x,p.y,NODE_R,0,Math.PI*2);
+      ctx.fillStyle='#2a2a2a';
+      ctx.fill();
+      ctx.strokeStyle='#555';
+      ctx.lineWidth=1.5;
+      ctx.stroke();
+      // crack lines
+      for(let c=0;c<3;c++){
+        const a=c*Math.PI*2/3+1;
+        ctx.beginPath();
+        ctx.moveTo(p.x,p.y);
+        ctx.lineTo(p.x+Math.cos(a)*NODE_R*0.85,p.y+Math.sin(a)*NODE_R*0.85);
+        ctx.strokeStyle='#555';
+        ctx.lineWidth=1;
+        ctx.stroke();
+      }
+      continue;
+    }
+
+    // normal branch
+    const glowR=isCurrent?NODE_R*2.2:NODE_R*1.6;
+    const g=ctx.createRadialGradient(p.x,p.y,0,p.x,p.y,glowR);
+    const gAlpha=isCurrent?0.35:0.18;
+    g.addColorStop(0,`hsla(${hue},70%,65%,${gAlpha})`);
+    g.addColorStop(1,'transparent');
+    ctx.fillStyle=g;
+    ctx.beginPath(); ctx.arc(p.x,p.y,glowR,0,Math.PI*2); ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(p.x,p.y,NODE_R,0,Math.PI*2);
+    ctx.fillStyle=isCurrent?`hsl(${hue},55%,30%)`:`hsl(${hue},45%,22%)`;
+    ctx.fill();
+    ctx.strokeStyle=isCurrent?`hsl(${hue},75%,60%)`:`hsl(${hue},60%,48%)`;
+    ctx.lineWidth=isCurrent?2.5:1.8;
+    ctx.stroke();
+
+    // leaf icon
+    ctx.save();
+    ctx.translate(p.x,p.y);
+    ctx.fillStyle=isCurrent?`hsl(${hue},75%,65%)`:`hsl(${hue},60%,55%)`;
+    ctx.beginPath();
+    ctx.ellipse(0,-2,5,8,0,0,Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawSprite(){
+  if(state==='gameover' && !sprite.flying) return;
+  const x=sprite.x, y=sprite.y;
+
+  // vine trail when flying
+  if(sprite.flying && streak>=3){
+    ctx.save();
+    ctx.strokeStyle=`hsla(${hue},70%,65%,${Math.min(streak*0.1,0.5)})`;
+    ctx.lineWidth=streak>=5?3:2;
+    ctx.shadowBlur=streak>=5?10:0;
+    ctx.shadowColor=`hsl(${hue},80%,65%)`;
+    ctx.beginPath();
+    ctx.moveTo(sprite.fromX,sprite.fromY);
+    ctx.quadraticCurveTo(W/2,H/2,x,y);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // sprite glow
+  const sg=ctx.createRadialGradient(x,y,0,x,y,SPRITE_R*2.5);
+  sg.addColorStop(0,`hsla(${hue},80%,70%,0.4)`);
+  sg.addColorStop(1,'transparent');
+  ctx.fillStyle=sg;
+  ctx.beginPath(); ctx.arc(x,y,SPRITE_R*2.5,0,Math.PI*2); ctx.fill();
+
+  // body
+  ctx.beginPath();
+  ctx.arc(x,y,SPRITE_R,0,Math.PI*2);
+  ctx.fillStyle=`hsl(${hue},65%,55%)`;
+  ctx.fill();
+  ctx.strokeStyle='#f0ead6';
+  ctx.lineWidth=2;
+  ctx.stroke();
+
+  // eyes
+  ctx.fillStyle='#f0ead6';
+  ctx.beginPath(); ctx.arc(x-4,y-2,2.5,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x+4,y-2,2.5,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#1a0d33';
+  ctx.beginPath(); ctx.arc(x-4,y-2,1.2,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x+4,y-2,1.2,0,Math.PI*2); ctx.fill();
+}
+
+function drawParticles(){
+  for(const p of particles){
+    if(!p.alive) continue;
+    ctx.save();
+    ctx.globalAlpha=p.life;
+    ctx.beginPath();
+    ctx.arc(p.x,p.y,p.r,0,Math.PI*2);
+    ctx.fillStyle=p.gold?`hsl(43,95%,58%)`:`hsl(${p.hue},75%,65%)`;
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawUI(){
+  if(state!=='playing') return;
+
+  // score
+  ctx.save();
+  ctx.font=`bold ${Math.round(W*0.13)}px 'Segoe UI',system-ui,sans-serif`;
+  ctx.textAlign='center';
+  ctx.textBaseline='top';
+  ctx.fillStyle='rgba(240,234,214,0.9)';
+  ctx.shadowBlur=10;
+  ctx.shadowColor=`hsl(${hue},60%,50%)`;
+  ctx.fillText(score, W/2, H*0.04);
+  ctx.restore();
+
+  // streak
+  if(streak>=3){
+    ctx.save();
+    ctx.font=`bold ${Math.round(W*0.055)}px 'Segoe UI',system-ui,sans-serif`;
+    ctx.textAlign='center';
+    ctx.textBaseline='top';
+    ctx.fillStyle=streak>=5?`hsl(43,95%,65%)`:`hsla(${hue},70%,70%,0.8)`;
+    ctx.fillText(`×${streak} streak`,W/2,H*0.04+W*0.14);
+    ctx.restore();
+  }
+
+  // tier name top-left
+  const tier=getTier(score);
+  ctx.save();
+  ctx.font=`${Math.round(W*0.038)}px 'Segoe UI',system-ui,sans-serif`;
+  ctx.textAlign='left';
+  ctx.textBaseline='top';
+  ctx.fillStyle=`hsla(${hue},60%,70%,0.7)`;
+  ctx.fillText(tier.name, W*0.04, H*0.04);
+  ctx.restore();
+
+  // best score top-right
+  ctx.save();
+  ctx.font=`${Math.round(W*0.038)}px 'Segoe UI',system-ui,sans-serif`;
+  ctx.textAlign='right';
+  ctx.textBaseline='top';
+  ctx.fillStyle='rgba(240,234,214,0.45)';
+  ctx.fillText(`Best: ${bestScore}`, W*0.96, H*0.04);
+  ctx.restore();
+
+  // tier flash overlay
+  if(tierFlash>0){
+    ctx.save();
+    ctx.globalAlpha=tierFlash*0.18;
+    ctx.fillStyle='white';
+    ctx.fillRect(0,0,W,H);
+    ctx.restore();
+  }
+
+  // tier badge
+  if(tierBadgeT>0 && tierName){
+    const alpha=Math.min(tierBadgeT,1)*Math.min(tierBadgeT*2,1);
+    ctx.save();
+    ctx.globalAlpha=alpha;
+    ctx.font=`bold ${Math.round(W*0.07)}px 'Segoe UI',system-ui,sans-serif`;
+    ctx.textAlign='center';
+    ctx.textBaseline='middle';
+    ctx.fillStyle=`hsl(${hue},80%,65%)`;
+    ctx.shadowBlur=20;
+    ctx.shadowColor=`hsl(${hue},80%,65%)`;
+    ctx.fillText(`TIER UP: ${tierName.toUpperCase()}`,W/2,H*0.28);
+    ctx.restore();
+  }
+
+  // perfect flash
+  if(perfectFlash>0){
+    ctx.save();
+    ctx.globalAlpha=perfectFlash*0.25;
+    ctx.fillStyle='#f39c12';
+    ctx.fillRect(0,0,W,H);
+    // PERFECT text
+    ctx.globalAlpha=perfectFlash;
+    ctx.font=`bold ${Math.round(W*0.08)}px 'Segoe UI',system-ui,sans-serif`;
+    ctx.textAlign='center';
+    ctx.textBaseline='middle';
+    ctx.fillStyle='#f39c12';
+    ctx.shadowBlur=20;
+    ctx.shadowColor='#f39c12';
+    ctx.fillText('PERFECT!',W/2,H*0.42);
+    ctx.restore();
+  }
+
+  // challenge banner
+  if(isChallenge){
+    ctx.save();
+    ctx.font=`${Math.round(W*0.042)}px 'Segoe UI',system-ui,sans-serif`;
+    ctx.textAlign='center';
+    ctx.textBaseline='top';
+    ctx.fillStyle='rgba(243,156,18,0.85)';
+    ctx.fillText(`Beat ${challengeScore} latches!`,W/2,H*0.925);
+    ctx.restore();
+  }
+
+  // reversal indicator
+  if(reversing){
+    ctx.save();
+    ctx.font=`${Math.round(W*0.038)}px 'Segoe UI',system-ui,sans-serif`;
+    ctx.textAlign='center';
+    ctx.textBaseline='bottom';
+    ctx.fillStyle='rgba(231,76,60,0.9)';
+    ctx.fillText('⟲ REVERSE',W/2,H*0.97);
+    ctx.restore();
+  }
+}
+
+function drawStart(){
+  drawBg();
+
+  // title
+  ctx.save();
+  ctx.textAlign='center';
+  ctx.textBaseline='middle';
+
+  // big leaf decoration
+  ctx.font=`${Math.round(W*0.2)}px serif`;
+  ctx.globalAlpha=0.12;
+  ctx.fillStyle='#2ecc71';
+  ctx.fillText('🌿',W/2,H*0.28);
+  ctx.globalAlpha=1;
+
+  ctx.font=`bold ${Math.round(W*0.13)}px 'Segoe UI',system-ui,sans-serif`;
+  ctx.fillStyle='#2ecc71';
+  ctx.shadowBlur=25;
+  ctx.shadowColor='#2ecc71';
+  ctx.fillText('VINE',W/2,H*0.35);
+  ctx.shadowBlur=0;
+  ctx.font=`bold ${Math.round(W*0.13)}px 'Segoe UI',system-ui,sans-serif`;
+  ctx.fillStyle='#f0ead6';
+  ctx.fillText('VAULT',W/2,H*0.47);
+
+  ctx.font=`${Math.round(W*0.048)}px 'Segoe UI',system-ui,sans-serif`;
+  ctx.fillStyle='rgba(240,234,214,0.6)';
+  ctx.fillText('Swing. Latch. Survive.',W/2,H*0.56);
+
+  // tap prompt pulse
+  const pulse=0.7+0.3*Math.sin(Date.now()*0.004);
+  ctx.globalAlpha=pulse;
+  ctx.font=`bold ${Math.round(W*0.058)}px 'Segoe UI',system-ui,sans-serif`;
+  ctx.fillStyle='#2ecc71';
+  ctx.fillText('TAP TO START',W/2,H*0.67);
+  ctx.globalAlpha=1;
+
+  if(bestScore>0){
+    ctx.font=`${Math.round(W*0.042)}px 'Segoe UI',system-ui,sans-serif`;
+    ctx.fillStyle='rgba(240,234,214,0.45)';
+    ctx.fillText(`Best: ${bestScore}`,W/2,H*0.76);
+  }
+
+  if(isChallenge && challengeScore>0){
+    ctx.font=`bold ${Math.round(W*0.05)}px 'Segoe UI',system-ui,sans-serif`;
+    ctx.fillStyle='rgba(243,156,18,0.9)';
+    ctx.fillText(`Can you beat ${challengeScore}?`,W/2,H*0.84);
+  }
+
+  ctx.restore();
+}
+
+function drawGameOver(){
+  drawBg();
+  // draw fallen sprite at hub
+  if(goSprite.alive){
+    ctx.save();
+    ctx.translate(goSprite.x,goSprite.y);
+    ctx.rotate(goSprite.spin*(1-scoreAnim)*10);
+    ctx.beginPath();
+    ctx.arc(0,0,SPRITE_R,0,Math.PI*2);
+    ctx.fillStyle=`hsl(${hue},40%,40%)`;
+    ctx.fill();
+    ctx.strokeStyle='#888';
+    ctx.lineWidth=2;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  const cy=H*0.3;
+  const s=scoreAnim;
+
+  ctx.save();
+  ctx.textAlign='center';
+  ctx.textBaseline='middle';
+
+  // score big
+  const sz=lerp(0,W*0.22,Math.min(s*2,1));
+  if(sz>0){
+    ctx.font=`bold ${Math.round(sz)}px 'Segoe UI',system-ui,sans-serif`;
+    ctx.fillStyle='#f0ead6';
+    ctx.shadowBlur=20;
+    ctx.shadowColor=`hsl(${hue},60%,50%)`;
+    const pulse=1+0.04*Math.sin(Date.now()*0.005);
+    ctx.save();
+    ctx.translate(W/2,cy);
+    ctx.scale(pulse,pulse);
+    ctx.fillText(score,0,0);
+    ctx.restore();
+  }
+
+  if(s>0.4){
+    const a=Math.min((s-0.4)*3,1);
+    ctx.globalAlpha=a;
+
+    ctx.font=`${Math.round(W*0.042)}px 'Segoe UI',system-ui,sans-serif`;
+    ctx.fillStyle='rgba(240,234,214,0.7)';
+    ctx.shadowBlur=0;
+    ctx.fillText(`Best streak: ×${bestStreak}`,W/2,cy+W*0.16);
+
+    if(newBest){
+      ctx.font=`bold ${Math.round(W*0.058)}px 'Segoe UI',system-ui,sans-serif`;
+      ctx.fillStyle='#f39c12';
+      ctx.shadowBlur=15;
+      ctx.shadowColor='#f39c12';
+      ctx.fillText('★ NEW BEST ★',W/2,cy+W*0.26);
+      ctx.shadowBlur=0;
+    } else {
+      ctx.font=`${Math.round(W*0.038)}px 'Segoe UI',system-ui,sans-serif`;
+      ctx.fillStyle='rgba(240,234,214,0.4)';
+      ctx.fillText(`Personal best: ${bestScore}`,W/2,cy+W*0.26);
+    }
+  }
+
+  ctx.globalAlpha=1;
+
+  if(s>0.65){
+    const a=Math.min((s-0.65)*4,1);
+    const btnY=cy+W*0.42;
+    const btnH=H*0.065;
+    const btnW=W*0.75;
+
+    // Share Score button
+    ctx.globalAlpha=a;
+    roundRect(W/2-btnW/2, btnY, btnW, btnH, 10);
+    ctx.fillStyle='#2ecc71';
+    ctx.fill();
+    ctx.font=`bold ${Math.round(W*0.052)}px 'Segoe UI',system-ui,sans-serif`;
+    ctx.fillStyle='#1a0d33';
+    ctx.fillText('Share Score 🌿',W/2,btnY+btnH/2);
+
+    // Challenge button
+    const btn2Y=btnY+btnH+H*0.02;
+    roundRect(W/2-btnW/2, btn2Y, btnW, btnH, 10);
+    ctx.strokeStyle='#2ecc71';
+    ctx.lineWidth=2;
+    ctx.stroke();
+    ctx.font=`bold ${Math.round(W*0.046)}px 'Segoe UI',system-ui,sans-serif`;
+    ctx.fillStyle='#2ecc71';
+    ctx.fillText('Challenge a Friend 🔗',W/2,btn2Y+btnH/2);
+
+    // Play Again button
+    const btn3Y=btn2Y+btnH+H*0.02;
+    roundRect(W/2-btnW/2*0.7, btn3Y, btnW*0.7, btnH*0.85, 10);
+    ctx.strokeStyle='rgba(240,234,214,0.4)';
+    ctx.lineWidth=1.5;
+    ctx.stroke();
+    ctx.font=`${Math.round(W*0.046)}px 'Segoe UI',system-ui,sans-serif`;
+    ctx.fillStyle='rgba(240,234,214,0.7)';
+    ctx.fillText('Play Again',W/2,btn3Y+btnH*0.85/2);
+
+    ctx.globalAlpha=1;
+
+    // store button rects for click handling
+    _btnRects={
+      share:{x:W/2-btnW/2,y:btnY,w:btnW,h:btnH},
+      challenge:{x:W/2-btnW/2,y:btn2Y,w:btnW,h:btn2Y+btnH},
+      play:{x:W/2-btnW*0.35,y:btn3Y,w:btnW*0.7,h:btnH*0.85},
+    };
+  }
+
+  ctx.restore();
+}
+
+let _btnRects=null;
+
+canvas.addEventListener('pointerdown', e=>{
+  if(state!=='gameover' || !_btnRects || scoreAnim<0.65) return;
+  const rect=canvas.getBoundingClientRect();
+  const scaleX=W/rect.width, scaleY=H/rect.height;
+  const cx=(e.clientX-rect.left)*scaleX;
+  const cy=(e.clientY-rect.top)*scaleY;
+  const b=_btnRects;
+  if(inRect(cx,cy,b.share)){ e.stopPropagation(); shareScore(); }
+  else if(inRect(cx,cy,b.challenge)){ e.stopPropagation(); challengeFriend(); }
+  // play again is handled by main pointerdown -> handleInput -> state='start'
+},{capture:true});
+
+function inRect(x,y,r){ return x>=r.x && x<=r.x+r.w && y>=r.y && y<=r.y+r.h; }
+
+function roundRect(x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.lineTo(x+w-r,y);
+  ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+  ctx.lineTo(x+w,y+h-r);
+  ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+  ctx.lineTo(x+r,y+h);
+  ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+  ctx.lineTo(x,y+r);
+  ctx.quadraticCurveTo(x,y,x+r,y);
+  ctx.closePath();
+}
+
+// ── draw main ─────────────────────────────────────────────────────────────────
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  ctx.save();
+  ctx.translate(shakeTx,shakeTy);
+
+  if(state==='start'){
+    drawStart();
+  } else if(state==='playing'){
+    drawBg();
+    drawRing();
+    drawHub();
+    drawBranches();
+    drawParticles();
+    drawSprite();
+    drawUI();
+  } else if(state==='gameover'){
+    drawGameOver();
+    drawParticles();
+  }
+
+  // toast
+  if(toastT>0){
+    const a=Math.min(toastT,1);
+    ctx.save();
+    ctx.globalAlpha=a;
+    ctx.font=`${Math.round(W*0.042)}px 'Segoe UI',system-ui,sans-serif`;
+    ctx.textAlign='center';
+    ctx.textBaseline='middle';
+    ctx.fillStyle='rgba(46,204,113,0.9)';
+    ctx.fillText(toastMsg,W/2,H*0.88);
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+// ── start ────────────────────────────────────────────────────────────────────
+requestAnimationFrame(ts=>{ last=ts; requestAnimationFrame(loop); });
+
+})();
+</script>
+</body>
+</html>
